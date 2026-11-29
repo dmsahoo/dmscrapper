@@ -61,3 +61,7 @@ tasks:
         document_id: ''                # empty: every document with no analysis yet
     timeout_seconds: 7200
     max_retries: 0                     # no automatic retry, so the model is not called twice
+
+
+
+# 29th nov 2026
