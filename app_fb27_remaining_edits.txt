@@ -1,0 +1,82 @@
+FB27 Highlight cited source text: remaining edits in app.py
+===========================================================
+Do the 4 edits, then Save, Deploy, Clear cache, and test.
+Keep the indentation exactly as shown (spaces at the start of each line).
+
+
+EDIT 1: Do not repeat the cited passage in the page view   (skip if already done)
+-----------------------------------------------------------------------------------
+Ctrl + F:
+    st.markdown(highlight_passage(c['chunk_text'], field_value), unsafe_allow_html=True)
+
+Replace that ONE line (inside the page loop) with this line (16 spaces at the start):
+
+                st.caption('Cited passage: shown with the supporting text highlighted at the top of this page.')
+
+
+EDIT 2: Make dates match (08 Oct 2026 = 8 October 2026)
+--------------------------------------------------------
+Ctrl + F:
+    def _words(text):
+
+Replace the whole function (it ends just before   def _best_sentences(  ) with this.
+Leave two empty lines after it.
+
+def _words(text):
+    '''Important words of a text. Month names count as their first 3 letters and numbers count without
+    leading zeros, so 08 Oct 2026 matches 8 October 2026.'''
+    months = ('jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec')
+    out = set()
+    for w in _WORD.findall(str(text or '').lower()):
+        if w.isdigit():
+            out.add(w.lstrip('0') or '0')
+        elif w[:3] in months and (len(w) == 3 or w in ('january', 'february', 'march', 'april', 'june',
+                                                       'july', 'august', 'september', 'sept', 'october',
+                                                       'november', 'december')):
+            out.add(w[:3])
+        elif len(w) >= 3 and w not in _STOP:
+            out.add(w)
+    return out
+
+
+EDIT 3: Explain when nothing is highlighted
+--------------------------------------------
+Ctrl + F:
+    st.markdown('<div style="border-left:4px solid
+
+Replace the 5 lines from that line down to (and including) the line
+    st.caption('The whole cited passage is shown. Individual sentences are highlighted when the link comes from Sources by field.')
+with these lines (8 spaces at the start):
+
+        passage_html = highlight_passage(c['chunk_text'], field_value)
+        st.markdown('<div style="border-left:4px solid #f2c94c;background:#f7f7f7;padding:10px 14px;'
+                    'border-radius:4px;margin-bottom:14px">' + passage_html + '</div>', unsafe_allow_html=True)
+        if not field_value:
+            st.caption('The whole cited passage is shown. Individual sentences are highlighted when the link comes from Sources by field.')
+        elif '<mark' not in passage_html:
+            st.caption('No sentence repeats the AI value word for word, so the whole passage above is the cited source.')
+
+
+EDIT 4: Remove the page selector, show only the cited page
+------------------------------------------------------------
+Ctrl + F:
+    st.selectbox('Page'
+
+You will see these 3 lines together:
+        cited = int(page) if int(page) in pages else pages[0]
+        page_no = st.selectbox('Page', pages, index=pages.index(cited))
+        st.subheader(f'Page {page_no}' + ('  (cited page)' if page_no == int(page) else ''))
+
+Replace the 3 lines with these 2 lines (8 spaces at the start):
+
+        page_no = int(page) if int(page) in pages else pages[0]
+        st.subheader(f'Page {page_no} (cited page)')
+
+
+TEST
+----
+1. Save app.py, Deploy the app, open it and use Clear cache.
+2. Open MAS Notice 643, expand Sources by field, click the Date introduced p.32 link.
+3. Expected: the date highlighted in yellow, or the caption
+   No sentence repeats the AI value word for word ...
+4. The cited passage appears once (top box), and the page view shows a one line note in its place.
