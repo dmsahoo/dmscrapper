@@ -1,0 +1,110 @@
+Published date in the Latest changes page
+=========================================
+
+What it adds
+1. A new column Published date, next to Date collected (the regulator's date from the website listing).
+2. A Filter by switch above the date box: Date collected or Published date.
+3. Clear filters also resets the switch.
+
+Only app.py changes. No new table, no new library, no job change.
+Your SMBC app.py may look slightly different from these lines. If an anchor does not match, send a screenshot.
+
+
+-----------------------------------------------------------------------
+STEP 0: Check that the view has published_date (SQL editor or a notebook)
+-----------------------------------------------------------------------
+
+SELECT law_or_regulation, info_collected_date, published_date, date_introduced
+FROM ucaidev.sng_rcm_gold.v_document_analysis_latest
+LIMIT 10
+
+If published_date is in the result, continue.
+If you get an error that published_date cannot be resolved, stop and send a screenshot (the view then needs the column).
+
+
+-----------------------------------------------------------------------
+STEP 1: The new column in the table
+Ctrl + F:  'info_collected_date': 'Date collected'
+-----------------------------------------------------------------------
+
+You land in the block that starts with  table = page_df[[  and ends with  .rename(columns={ ... })
+
+1a. Directly ABOVE the line  table = page_df[[  add (same indentation):
+
+    # Published date: the regulator's date from the website listing, shown like Date introduced (30 Jan 2026)
+    page_df['published_date'] = pd.to_datetime(page_df['published_date'], errors='coerce',
+                                               dayfirst=True).dt.strftime('%d %b %Y').fillna('')
+
+1b. In the list of columns, add  'published_date',  directly AFTER  'info_collected_date',
+    Example (keep your own other columns as they are):
+
+    table = page_df[['info_collected_date', 'published_date', 'law_or_regulation', 'regulator_id', 'event_type',
+                     'change_label', 'date_introduced', 'compliance_risk_category', 'importance',
+                     'relevance_label']].rename(columns={
+
+1c. In the rename dictionary, directly AFTER  'info_collected_date': 'Date collected',  add:
+
+        'published_date': 'Published date',
+
+
+-----------------------------------------------------------------------
+STEP 2: The Filter by switch
+Ctrl + F:  date_input(
+-----------------------------------------------------------------------
+
+You land on the line that creates the Date collected box, for example:
+    dates = f6.date_input('Date collected', value=(min_d, max_d), key='dates')
+A few lines ABOVE it there is:
+    collected = pd.to_datetime(df['info_collected_date'])
+
+2a. Directly ABOVE the line  collected = pd.to_datetime(  add:
+
+    date_basis = f6.radio('Filter by', ['Date collected', 'Published date'], horizontal=True, key='date_basis')
+    date_col = 'info_collected_date' if date_basis == 'Date collected' else 'published_date'
+
+    (use the same column name as your date box, f6 in this example)
+
+2b. Change the line  collected = pd.to_datetime(df['info_collected_date'])  to:
+
+    collected = pd.to_datetime(df[date_col], errors='coerce', dayfirst=True)
+
+2c. In the date_input line, change the label to date_basis and the key to one key per date field:
+
+    dates = f6.date_input(date_basis, value=(min_d, max_d), key=f'dates_{date_col}')
+
+    (one key per field, so switching between the two fields shows the right date range straight away)
+
+
+-----------------------------------------------------------------------
+STEP 3: Apply the switch in the filtering
+Ctrl + F:  view['info_collected_date']
+-----------------------------------------------------------------------
+
+You land on a line like:
+        d = pd.to_datetime(view['info_collected_date'])
+Change it to:
+        d = pd.to_datetime(view[date_col], errors='coerce', dayfirst=True)
+
+
+-----------------------------------------------------------------------
+STEP 4: Clear filters resets the switch
+Ctrl + F:  for key in ['search'
+-----------------------------------------------------------------------
+
+Replace  'dates'  in that list with the two new date keys, and add  'date_basis' , for example:
+        for key in ['search', 'regulator', 'change', 'category', 'importance', 'relevance',
+                    'dates_info_collected_date', 'dates_published_date', 'date_basis']:
+
+
+-----------------------------------------------------------------------
+STEP 5: Deploy and test
+-----------------------------------------------------------------------
+1. Save app.py, Deploy the app, then Clear cache (menu at the top right).
+2. The table shows Published date next to Date collected.
+3. Choose Filter by: Published date, and set January 2026. Only items the regulator published in January appear.
+4. Choose Filter by: Date collected. The old behaviour comes back.
+5. Click Clear filters. The switch goes back to Date collected.
+
+Notes
+1. A row with no published date shows an empty cell. It drops out when filtering by Published date.
+2. Each field remembers its own date range, so switching back and forth keeps what the user picked for each.
