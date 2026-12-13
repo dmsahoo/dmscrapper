@@ -1,0 +1,387 @@
+FB28: Ask the Q and A Agent about a specific historical version (no upload)
+==========================================================================
+
+WHAT THE USER GETS
+1. AI Assistant tab, under Clear chat: a new box Ask about a historical version.
+2. Document: pick a rule (for example Notice 643) or a document that has older versions.
+3. Version: pick an edition or version, for example Edition 3, 30 Jun 2014, full text, superseded.
+4. Ask a question. The agent answers ONLY from that version's text and cites it.
+5. Empty Document box: the assistant works exactly as today.
+
+WHERE THE VERSIONS COME FROM
+1. Rule editions (new file at a new link), for example the Notice 643 editions 2013 to 2026:
+   ucaidev.sng_rcm_gold.rule_versions (rule_id, rule_version, document_id, relation, is_cancelled, issue_date, file_name)
+2. Versions of the same document (same link, content changed, v1 and v2): none in SMBC yet,
+   they appear in the picker automatically once a document gets a v2.
+3. The text of every version: ucaidev.sng_rcm_silver.document_content (document_id, version, content_text).
+
+LINEAGE
+   Normal question:      Gold chunks index (fn_search_chunks)  ->  answer           (unchanged)
+   Historical version:   rule_versions or Silver versions (the picker)
+                         -> Silver document_content (that version's full text only)
+                         -> the 8 best matching passages -> answer -> G2 check
+
+No new table, no new index, no new library. G1, G2 and MLflow tracing stay the same.
+
+FILES CHANGED:  qa_agent.py (Parts 2 to 4), app.py (Parts 5 to 8)
+ORDER:          Part 0 and 1 first (checks), then 2 to 8, then Part 9 (deploy and test).
+Every part has a Ctrl + F anchor. If an anchor is not found, stop and send a screenshot.
+
+
+=======================================================================
+PART 0: CHECKS (SQL, internal workspace, testing notebook)
+=======================================================================
+
+0a. Every Notice 643 edition has its text in Silver:
+
+SELECT rv.rule_version, rv.relation, rv.is_cancelled, rv.issue_date, rv.file_name,
+       c.version AS silver_version, length(c.content_text) AS text_length
+FROM ucaidev.sng_rcm_gold.rule_versions rv
+LEFT JOIN ucaidev.sng_rcm_silver.document_content c ON c.document_id = rv.document_id
+WHERE rv.rule_id = 'MAS_NOTICE_643'
+ORDER BY rv.rule_version
+
+   Expected: every row has text_length above 0.
+   Rows with null are not offered in the picker (no text to answer from), nothing else breaks.
+   If the query fails on content_text: run  SELECT * FROM ucaidev.sng_rcm_silver.document_content LIMIT 1
+   and replace content_text in Parts 3 and 6 with the real column name.
+
+0b. One row per document and version in Silver (expected: no rows):
+
+SELECT document_id, version, count(*) AS row_count
+FROM ucaidev.sng_rcm_silver.document_content
+GROUP BY document_id, version
+HAVING count(*) > 1
+
+   If rows come back, the text is split over several rows. The code joins them, so it still works.
+
+
+=======================================================================
+PART 1: ACCESS (ask Yasuda san)
+=======================================================================
+The app's service principal reads Gold today. FB28 also reads Silver and rule_versions:
+
+GRANT USE SCHEMA ON SCHEMA ucaidev.sng_rcm_silver TO `<app service principal>`;
+GRANT SELECT ON TABLE ucaidev.sng_rcm_silver.document_content TO `<app service principal>`;
+GRANT SELECT ON TABLE ucaidev.sng_rcm_gold.rule_versions TO `<app service principal>`;
+
+The app service principal is shown on the app page: Compute, Apps, sng-rcm-reg-scanner.
+The last grant is probably already there (the app reads rule_versions for New edition).
+Without the Silver grant the app does not crash: the version box shows a short message instead.
+
+
+=======================================================================
+PART 2: qa_agent.py, helper functions
+Ctrl + F:  class QAAgent
+=======================================================================
+Check that the imports at the top include:  import re   (add it if missing)
+
+Paste this block directly ABOVE the line  class QAAgent  (no indentation, empty line before and after):
+
+# FB28: split the full text of one historical version into passages, and keep the ones that best match the question
+PASSAGE_CHARS = 3000
+_QWORD = re.compile(r'[a-z0-9]+')
+_QSTOP = {'the', 'and', 'for', 'are', 'with', 'that', 'this', 'what', 'which', 'does', 'from', 'have', 'has',
+          'was', 'were', 'into', 'under', 'about', 'their', 'there', 'will', 'shall', 'been', 'any', 'all',
+          'not', 'but', 'can', 'may', 'its', 'how', 'when', 'who', 'version', 'edition', 'notice'}
+
+
+def split_passages(text):
+    '''Cut a long text into passages of about PASSAGE_CHARS characters, at paragraph breaks where possible.'''
+    passages, current = [], ''
+    for para in re.split(r'\n\s*\n', str(text or '')):
+        para = para.strip()
+        if not para:
+            continue
+        if current and len(current) + len(para) > PASSAGE_CHARS:
+            passages.append(current)
+            current = ''
+        current = (current + '\n\n' + para).strip()
+        while len(current) > PASSAGE_CHARS:              # a very long paragraph is cut into pieces
+            passages.append(current[:PASSAGE_CHARS])
+            current = current[PASSAGE_CHARS:]
+    if current:
+        passages.append(current)
+    return passages
+
+
+def best_passages(passages, question, top_k):
+    '''The top_k passages that share the most important words with the question, in document order.'''
+    words = {w for w in _QWORD.findall(question.lower()) if len(w) >= 3 and w not in _QSTOP}
+    if not words:
+        return list(enumerate(passages[:top_k], start=1))
+    scored = []
+    for n, p in enumerate(passages, start=1):
+        score = len(words & set(_QWORD.findall(p.lower())))
+        if score:
+            scored.append((score, n, p))
+    scored.sort(key=lambda s: (-s[0], s[1]))              # best match first
+    return [(n, p) for _, n, p in sorted(scored[:top_k], key=lambda s: s[1])]   # then in document order
+
+
+=======================================================================
+PART 3: qa_agent.py, the Silver table and two new methods (inside class QAAgent)
+=======================================================================
+
+3a. Ctrl + F:  def __init__(self, warehouse_id
+    At the END of its parameter list, after  environment=None  , add  , content_table=None
+    so the line ends like:
+                 search_top_k=8, max_tool_rounds=4, max_output_tokens=4000, environment=None, content_table=None):
+
+3b. In the same __init__, directly BELOW the line  self.environment = environment  add (same indentation):
+
+        self.content_table = content_table                   # FB28: Silver table with the full text of every version
+
+3c. Ctrl + F:  def answer(self, question
+    Paste these two methods directly ABOVE that line (same indentation as  def answer  , 4 spaces):
+
+    # FB28 tool: the passages of ONE stored version that best match the question (Silver full text).
+    # The document id and version are passed as SQL parameters, never pasted into the SQL text
+    @mlflow.trace(span_type='TOOL')
+    def read_version(self, document_id, version, question):
+        rows = self.run_sql(
+            f'SELECT content_text FROM {self.content_table} '
+            'WHERE document_id = :doc AND version = CAST(:ver AS INT)',
+            {'doc': document_id, 'ver': str(version)})
+        text = '\n\n'.join(str(r.get('content_text') or '') for r in rows)
+        if not text.strip():
+            return []
+        link = f'?doc={document_id}&v={version}&page=1'
+        found = best_passages(split_passages(text), question, self.search_top_k)
+        return [{'passage_no': n, 'doc_link': link, 'chunk_text': p} for n, p in found]
+
+    # FB28: answer from the chosen historical version only. The passages are read first and given to the
+    # model directly, so it cannot switch to another version or to the search index
+    def _answer_from_version(self, question, scope, g1):
+        doc_id, ver = scope['document_id'], scope['version']
+        title = re.sub(r'[\[\]()]', '', str(scope.get('title') or 'Document'))     # safe inside a link label
+        label = re.sub(r'[\[\]()]', '', str(scope.get('label') or f'version {ver}'))
+        tools_used = [f'read_version {label}']
+        try:
+            passages = self.read_version(doc_id, ver, question)
+        except Exception as e:                                    # for example no access to Silver yet
+            return {'answer': NOT_FOUND, 'status': 'NOT_FOUND',
+                    'reasons': g1['reasons'] + [f'version text not available ({type(e).__name__})'],
+                    'tools': tools_used}
+        if not passages:
+            return {'answer': NOT_FOUND, 'status': 'NOT_FOUND', 'reasons': g1['reasons'], 'tools': tools_used}
+        link = passages[0]['doc_link']
+        amendment_note = ''
+        if str(scope.get('relation') or '').upper() == 'AMENDMENT':
+            amendment_note = ('This edition is an amendment notice: it lists only the changes to the rule, '
+                              'not the full rule. Say so in the answer. ')
+        context = '\n\n'.join(f'[Passage {p["passage_no"]}]\n{p["chunk_text"]}' for p in passages)
+        instruction = (f'Answer only from the passages below. They come from {title}, {label}. '
+                       f'Do not use any other version, any other document or any other knowledge. '
+                       f'{amendment_note}'
+                       f'Cite the source as [{title}, {label}]({link}). '
+                       f'If the passages do not contain the answer, reply: {NOT_FOUND}')
+        messages = [{'role': 'system', 'content': self.system_prompt()},
+                    {'role': 'user', 'content': instruction + '\n\n' + context + '\n\nQuestion: ' + question}]
+        response = self.model_client().chat.completions.create(
+            model=self.model, messages=messages, max_tokens=self.max_output_tokens, temperature=0)
+        text = clean_citations(response.choices[0].message.content or NOT_FOUND)
+        g2 = self.guard.check_answer(text, {link})                      # G2: same checks as a normal answer
+        if not g2['allowed']:
+            return {'answer': BLOCKED_ANSWER, 'status': 'BLOCKED_ANSWER',
+                    'reasons': g1['reasons'] + g2['reasons'], 'tools': tools_used}
+        return {'answer': text, 'status': 'NOT_FOUND' if NOT_FOUND in text else 'ANSWERED',
+                'reasons': g1['reasons'], 'tools': tools_used}
+
+    NOTE on 3c: the line with  [Passage {p["passage_no"]}]  must use double quotes inside the f string,
+    exactly as written, because the f string itself uses single quotes.
+
+
+=======================================================================
+PART 4: qa_agent.py, pass the chosen version through
+=======================================================================
+
+4a. Ctrl + F:  def answer(self, question
+    At the END of its parameter list, add  , version_scope=None
+    so it ends like:   def answer(self, question, session_id=None, user_hash=None, request_id=None, version_scope=None):
+
+4b. In the same method, Ctrl + F:  result = self._answer_checked(g1)
+    Change it to:
+            result = self._answer_checked(g1, version_scope)
+
+4c. Ctrl + F:  def _answer_checked(self, g1):
+    Change that line to:
+    def _answer_checked(self, g1, version_scope=None):
+
+4d. In _answer_checked, find the line  question = g1['question']  and directly BELOW it add (8 spaces):
+
+        if version_scope:                                               # FB28: answer from one chosen version only
+            return self._answer_from_version(question, version_scope, g1)
+
+    The block above it (if not g1['allowed']: return ... BLOCKED_QUESTION) stays first,
+    so a blocked question is still blocked before any version is read.
+
+
+=======================================================================
+PART 5: app.py, the table names
+Ctrl + F:  HISTORY_VIEW =     (or, if not found:  VIEW =  )
+=======================================================================
+Directly BELOW that line add:
+
+CONTENT_TABLE = 'ucaidev.sng_rcm_silver.document_content'               # FB28: full text of every version (Silver)
+RULE_VERSIONS_TABLE = 'ucaidev.sng_rcm_gold.rule_versions'              # FB28: editions of each rule
+
+If the lines around it build names from the config (for example table(CFG, ...)), and you already have a
+constant for rule_versions (used by load_rule_members), reuse that constant instead of adding a second one.
+
+
+=======================================================================
+PART 6: app.py, give the agent the Silver table
+Ctrl + F:  return QAAgent(
+=======================================================================
+Add one more argument before the closing bracket, after  environment=APP_ENV  :
+
+                   environment=APP_ENV,
+                   content_table=CONTENT_TABLE)
+
+(put a comma after environment=APP_ENV, and move the closing bracket to after content_table=CONTENT_TABLE)
+
+
+=======================================================================
+PART 7: app.py, load the choices for the picker
+Ctrl + F:  def get_agent(
+=======================================================================
+Paste this block directly ABOVE the  @st.cache_resource  line of get_agent (no indentation):
+
+# FB28: the historical versions a user can ask about. Only versions whose text is in Silver are offered.
+# 1. Rule editions (each edition is its own document), from rule_versions
+# 2. Documents with several versions of their own (same link, content changed)
+@st.cache_data(ttl=300)
+def load_version_choices():
+    editions = run_query(
+        'SELECT rv.rule_id, rv.rule_version, rv.relation, rv.is_cancelled, rv.issue_date, rv.item_title, '
+        'rv.file_name, rv.document_id, c.version '
+        f'FROM {RULE_VERSIONS_TABLE} rv '
+        f'JOIN (SELECT document_id, max(version) AS version FROM {CONTENT_TABLE} '
+        '      WHERE content_text IS NOT NULL GROUP BY document_id) c ON c.document_id = rv.document_id', {})
+    versions = run_query(
+        'SELECT c.document_id, c.version, max(h.law_or_regulation) AS title, '
+        'max(h.info_collected_date) AS collected '
+        f'FROM {CONTENT_TABLE} c '
+        f'LEFT JOIN {HISTORY_VIEW} h ON h.document_id = c.document_id AND h.version = c.version '
+        f'WHERE c.document_id IN (SELECT document_id FROM {CONTENT_TABLE} GROUP BY document_id '
+        '                        HAVING count(DISTINCT version) > 1) '
+        'GROUP BY c.document_id, c.version', {})
+    return editions, versions
+
+
+# FB28: turn the two lists into one list of documents, each with its versions (newest first)
+def version_picker_options():
+    editions, versions = load_version_choices()
+    options = {}                                          # key -> {'title': ..., 'versions': [scope, ...]}
+    for rule_id, rows in editions.groupby('rule_id'):
+        rows = rows.sort_values('rule_version', ascending=False)
+        title = str(rows['item_title'].iloc[0] or rule_id)
+        items = []
+        for _, r in rows.iterrows():
+            day = pd.to_datetime(r['issue_date'], errors='coerce')
+            parts = [f"Edition {int(r['rule_version'])}"]
+            if pd.notna(day):
+                parts.append(day.strftime('%d %b %Y'))
+            parts.append('amendment' if str(r['relation']).upper() == 'AMENDMENT' else 'full text')
+            if bool(r['is_cancelled']):
+                parts.append('superseded')
+            items.append({'document_id': r['document_id'], 'version': int(r['version']), 'title': title,
+                          'label': ', '.join(parts), 'relation': r['relation'], 'file_name': r['file_name']})
+        options['rule:' + rule_id] = {'title': f'{title} ({rule_id})', 'versions': items}
+    for doc_id, rows in versions.groupby('document_id'):
+        rows = rows.sort_values('version', ascending=False)
+        title = str(rows['title'].dropna().iloc[0]) if rows['title'].notna().any() else doc_id[:12]
+        items = []
+        for _, r in rows.iterrows():
+            day = pd.to_datetime(r['collected'], errors='coerce')
+            label = f"Version {int(r['version'])}" + (f", collected {day.strftime('%d %b %Y')}" if pd.notna(day) else '')
+            items.append({'document_id': doc_id, 'version': int(r['version']), 'title': title,
+                          'label': label, 'relation': 'VERSION', 'file_name': None})
+        options['doc:' + doc_id] = {'title': title, 'versions': items}
+    return dict(sorted(options.items(), key=lambda kv: kv[1]['title'].lower()))
+
+NOTE on Part 7: if HISTORY_VIEW has a different name in your app.py, use that name. The query only needs
+the columns document_id, version, law_or_regulation and info_collected_date.
+pd (pandas) is already imported in app.py (the filters use pd.to_datetime).
+
+
+=======================================================================
+PART 8: app.py, the picker and the answer (AI Assistant tab, 3 edits)
+=======================================================================
+
+8a. THE PICKER.  Ctrl + F:  if st.button('Clear chat'
+    The next line is  st.session_state['messages'] = []  .
+    Directly BELOW that line, paste this block. Indentation: same as the  if st.button('Clear chat'  line.
+
+        # FB28: ask about one historical version. Empty Document box means the normal search
+        st.markdown('**Ask about a historical version**')
+        version_scope = None
+        try:
+            picker = version_picker_options()
+        except Exception:                                     # for example no access to Silver yet
+            logger.exception('Historical versions could not be loaded')
+            picker = {}
+        if not picker:
+            st.caption('No historical versions are available yet.')
+        else:
+            doc_key = st.selectbox('Document', [''] + list(picker), key='fb28_doc',
+                                   format_func=lambda k: picker[k]['title'] if k else 'All current documents')
+            if doc_key:
+                items = picker[doc_key]['versions']
+                pick = st.selectbox('Version', list(range(len(items))), key='fb28_version_' + doc_key,
+                                    format_func=lambda i: items[i]['label'])
+                version_scope = items[pick]
+                if version_scope.get('file_name'):
+                    st.caption(f"File: {version_scope['file_name']}")
+
+8b. THE BANNER.  Ctrl + F:  st.caption('Ask about the collected regulatory documents.
+    That caption runs over two lines. Directly BELOW its second line, paste (same indentation):
+
+        if version_scope:
+            st.info(f"Answering from {version_scope['title']}, {version_scope['label']} only. "
+                    'Clear the Document box to search all current documents.')
+
+8c. PASS THE VERSION.  Ctrl + F:  result = get_agent().answer(question
+    The call continues on the next line and ends with  request_id=request_id)
+    Change the end to:
+                                                        request_id=request_id, version_scope=version_scope)
+
+    Optional, in the same area: the spinner text  'Searching the regulatory documents...'  can stay.
+
+
+=======================================================================
+PART 9: DEPLOY AND TEST
+=======================================================================
+1. Save qa_agent.py and app.py. Deploy the app (restart it), then Clear cache in the app menu.
+   get_agent is cached, so a restart is needed for the new QAAgent code.
+2. AI Assistant tab: the box Ask about a historical version shows a Document list.
+   Notice 643 should be there, with its editions from 2013 to 2026.
+3. Test A, an old edition:
+   Document: Notice 643.  Version: Edition 3, 30 Jun 2014, full text, superseded.
+   Ask: What are the requirements for transactions with related parties ?
+   Expected: an answer from the 2014 text, citing [Notice 643..., Edition 3, 30 Jun 2014, ...].
+4. Test B, compare: pick Edition 8 (2026, full text) and ask the same question.
+   Expected: an answer from the 2026 text. Differences between the two answers show the change over time.
+5. Test C, an amendment: pick Edition 9 (2026, amendment).
+   Expected: the answer says it is an amendment notice listing only the changes.
+6. Test D, back to normal: set Document to All current documents and ask a question.
+   Expected: the normal assistant with search over current documents, as before.
+7. Test E, a question not in that edition (for example about Notice 626):
+   Expected: the not found answer, because the agent may only use the chosen edition.
+8. MLflow: the trace of a version question shows a read_version span, with G1 and G2 as usual.
+
+If the Document box says No historical versions are available yet:
+   1. Check the Silver grant (Part 1).
+   2. Check the app log (app_log) for Historical versions could not be loaded and its error.
+
+KNOWN LIMITS (for the tracker)
+1. Version answers use keyword matching inside one version (no vector search). Enough for one document.
+2. The citation opens the stored copy of that version on page 1.
+3. Same document versions (v1, v2) appear automatically once a document is CHANGED in the scraper.
+
+TRACKER RESPONSE (FB28)
+Implemented: in the AI Assistant, users select a document and one of its historical versions (MAS rule
+editions from rule_versions, and older versions of the same document), and ask questions answered only
+from that version's stored text in Silver, with a citation to that version. No upload needed. Guardrails
+G1 and G2 and MLflow tracing apply as for normal questions.
