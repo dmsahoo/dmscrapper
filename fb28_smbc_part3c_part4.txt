@@ -1,0 +1,131 @@
+FB28: Part 3c and Part 4 for the SMBC qa_agent.py (REPLACES Part 3c and Part 4 of the first file)
+=================================================================================================
+
+WHY THIS FILE
+The SMBC qa_agent.py is newer than the code zip. Three things differ, and FB28 must follow them:
+1. Agent scope: every tool call goes through self.scope.check_tool(name, args) (lines 271 to 275).
+2. Usage tags: every model call sends extra_headers=gateway_headers(build_usage_tags(tags, stage=...)).
+3. No temperature: the model rejects it (comment on line 240). The first file had temperature=0, removed here.
+Parts 2, 3a and 3b of the first file stay as you already pasted them.
+
+
+=======================================================================
+PART 3c: the two new methods
+Ctrl + F:  # Answer one question.
+=======================================================================
+Click at the start of that comment line (line 189), press Enter twice, go up one line,
+and paste the block below. Every def and the @mlflow line has exactly 4 spaces in front.
+
+    # FB28 tool: the passages of ONE stored version that best match the question (Silver full text).
+    # The document id and version reach SQL only as parameters
+    @mlflow.trace(span_type='TOOL')
+    def read_version(self, document_id, version, question):
+        rows = self.run_sql(
+            f'SELECT content_text FROM {self.content_table} '
+            'WHERE document_id = :doc AND version = CAST(:ver AS INT)',
+            {'doc': document_id, 'ver': str(version)})
+        text = '\n\n'.join(str(r.get('content_text') or '') for r in rows)
+        if not text.strip():
+            return []
+        link = f'?doc={document_id}&v={version}&page=1'
+        found = best_passages(split_passages(text), question, self.search_top_k)
+        return [{'passage_no': n, 'doc_link': link, 'chunk_text': p} for n, p in found]
+
+    # FB28: answer from the chosen historical version only. Same controls as a normal answer:
+    # agent scope check on the tool, usage tags on the model call, G2 on the answer
+    def _answer_from_version(self, question, version_scope, g1, tags=None):
+        doc_id = str(version_scope['document_id'])
+        ver = int(version_scope['version'])
+        title = re.sub(r'[\[\]()]', '', str(version_scope.get('title') or 'Document'))
+        label = re.sub(r'[\[\]()]', '', str(version_scope.get('label') or f'version {ver}'))
+        tools_used = ['read_version']
+        not_found = {'answer': NOT_FOUND, 'status': 'NOT_FOUND', 'reasons': g1['reasons'],
+                     'tools': tools_used, 'question': question, 'sources': [], 'regulators': []}
+
+        # Agent scope, as for every other tool. A ScopeViolation is not caught: it stops the request
+        args = {'document_id': doc_id, 'version': ver, 'question': question}
+        if self.scope is not None:
+            try:
+                args = self.scope.check_tool('read_version', args)
+            except ToolArgumentRejected:
+                return {**not_found, 'reasons': g1['reasons'] + ['version argument rejected']}
+        try:
+            passages = self.read_version(**args)
+        except Exception as e:                                       # for example no access to Silver
+            return {**not_found, 'reasons': g1['reasons'] + [f'version text not available ({type(e).__name__})']}
+        if not passages:
+            return not_found
+
+        link = passages[0]['doc_link']
+        amendment_note = ''
+        if str(version_scope.get('relation') or '').upper() == 'AMENDMENT':
+            amendment_note = ('This edition is an amendment notice: it lists only the changes to the rule, '
+                              'not the full rule. Say so in the answer. ')
+        context = '\n\n'.join('[Passage ' + str(p['passage_no']) + ']\n' + p['chunk_text'] for p in passages)
+        instruction = (f'Answer only from the passages below. They come from {title}, {label}. '
+                       'Do not use any other version, any other document or any other knowledge. '
+                       f'{amendment_note}'
+                       f'Cite the source as [{title}, {label}]({link}). '
+                       f'If the passages do not contain the answer, reply: {NOT_FOUND}')
+        messages = [{'role': 'system', 'content': self.system_prompt()},
+                    {'role': 'user', 'content': instruction + '\n\n' + context + '\n\nQuestion: ' + question}]
+        response = self.model_client().chat.completions.create(
+            model=self.model, messages=messages, max_tokens=self.max_output_tokens,   # no temperature
+            extra_headers=gateway_headers(build_usage_tags(tags, stage='version_answer')))
+        text = clean_citations(response.choices[0].message.content or NOT_FOUND)
+
+        # G2: the only allowed link is the chosen version
+        g2 = self.guard.check_answer(text, {link})
+        if not g2['allowed']:
+            return {'answer': BLOCKED_ANSWER, 'status': 'BLOCKED_ANSWER',
+                    'reasons': g1['reasons'] + g2['reasons'], 'tools': tools_used}
+        return {'answer': text, 'status': 'NOT_FOUND' if NOT_FOUND in text else 'ANSWERED',
+                'reasons': g1['reasons'], 'tools': tools_used, 'question': question,
+                'sources': [], 'regulators': []}
+
+
+=======================================================================
+PART 4: pass the chosen version through (4 small edits)
+=======================================================================
+
+4a. Ctrl + F:  def answer(self, question
+    Change the line to:
+    def answer(self, question, session_id=None, user_hash=None, request_id=None, version_scope=None):
+
+4b. Ctrl + F:  result = self._answer_checked(g1, tags)
+    Change the line to (same indentation as now):
+                result = self._answer_checked(g1, tags, version_scope)
+
+4c. Ctrl + F:  def _answer_checked(self, g1, tags=None):
+    Change the line to:
+    def _answer_checked(self, g1, tags=None, version_scope=None):
+
+4d. In _answer_checked, Ctrl + F:  question = g1['question']
+    Directly BELOW that line add (8 spaces, same as the question line):
+
+        if version_scope:                                               # FB28: answer from one chosen version only
+            return self._answer_from_version(question, version_scope, g1, tags)
+
+    The G1 block above it stays first, so a blocked question is blocked before any version is read.
+
+
+=======================================================================
+PART 4e: declare read_version in the agent scope (needed, or every version question stops)
+=======================================================================
+self.scope.check_tool raises ScopeViolation for an unknown tool or an undeclared argument.
+read_version is new, so it must be declared where get_changes and search_chunks are declared.
+
+Find it:  in app.py and in the config folder, Ctrl + F  search_chunks
+The match that lists allowed tools with their arguments (often in config/dev.yaml, under a scope or
+allowed_tools key) is the place. Add read_version next to search_chunks, with the 3 arguments:
+document_id, version, question. Follow the exact format of the search_chunks entry.
+Send a screenshot of that place before editing, so the format is checked.
+
+
+=======================================================================
+CHECKS AFTER PASTING
+=======================================================================
+1. Top of qa_agent.py: the imports include re, mlflow, NOT_FOUND, BLOCKED_ANSWER, clean_citations,
+   ToolArgumentRejected, gateway_headers and build_usage_tags. All except re are already used in the file.
+2. Ctrl + F  temperature : it should appear only in the existing comment on line 240, not in FB28 code.
+3. Ctrl + F  version_scope : it should appear in the lines from 4a, 4b, 4c and 4d, and inside _answer_from_version.
